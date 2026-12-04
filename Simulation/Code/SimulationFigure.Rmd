@@ -1,0 +1,167 @@
+---
+title: "Code Supplement: Simulation Figures"
+author: "Hangcen Zou and Debashis Mondal"
+date: "`r Sys.Date()`"
+output: html_document
+fontsize: 11pt
+geometry: margin=1in
+---
+
+# Overview
+
+This document provides reproducible code for the figures presented in the simulation section of the main manuscript, including:
+
+1. Violin Plot for Monte Carlo Simulations
+2. Plot for Score Equations
+
+
+# Load Output
+```{r}
+#------------ Monte Carlo Output ------------# 
+selected_lam <- read.csv("../Output/selected_lam_mc.txt", sep="")
+dense_lam <- read.csv("../Output/dense_lam_mc.txt", sep="")
+hutchinson_lam <- read.csv("../Output/hutchinson_lam_mc.txt", sep="")
+
+
+#------------ Score Equation Output ------------# 
+lam0_score <- read.csv("../Output/lam0_score.txt", sep="")
+lam1_score <- read.csv("../Output/lam1_score.txt", sep="")
+
+lam0_grid <- lam0_score[,"lam0_grid"]
+lam1_grid <- lam1_score[,"lam1_grid"]
+
+selected_score0 <- lam0_score[,"selected_score0"]
+selected_score1 <- lam1_score[,"selected_score1"]
+
+dense_score0 <- lam0_score[,"dense_score0"]
+dense_score1 <- lam1_score[,"dense_score1"]
+
+stoch_score0 <- lam0_score[,"stoch_score0"]
+stoch_score1 <- lam1_score[,"stoch_score1"]
+
+```
+
+
+# Monte Carlo violin plot
+```{r}
+#------------- Log-scale violin plot -------------#
+
+# Reorder data by parameter
+dat <- cbind(selected_lam[, "lam0"], dense_lam[, "lam0"], hutchinson_lam[, "lam0"],
+  selected_lam[, "lam1"], dense_lam[, "lam1"], hutchinson_lam[, "lam1"])
+
+# Log transformation
+stopifnot(all(is.finite(dat)), all(dat > 0))
+log_dat <- log10(dat)
+
+# Violin positions
+at_pos <- c(1, 2, 3, 5, 6, 7)
+
+# Width of each violin
+violin_width <- 0.35
+
+# Plot settings
+par(mar = c(4, 4.5, 1, 1))
+par(mar = c(3.3, 3, 0.2, 1), mgp = c(3, 0.6, 0))
+
+plot(NA, xlim = c(0.4, 7.6), ylim = range(log_dat), 
+     xlab = "", ylab = "", xaxt = "n", bty = "o")
+
+#------------- Draw violins -------------#
+
+# Fill color
+fill_col <- rep(c("white", "black", "gray"), 2)
+  
+for (j in 1:6) {
+
+  v <- log_dat[, j]
+
+  # Kernel density estimate
+  d <- density(v, from = min(v), to = max(v), n = 512)
+
+  # Scale density to violin width
+  w <- d$y / max(d$y) * violin_width
+
+  # Violin polygon
+  x_poly <- c(at_pos[j] - w, rev(at_pos[j] + w))
+  y_poly <- c(d$x, rev(d$x))
+
+  polygon(
+    x_poly, y_poly,
+    col = fill_col[j],
+    border = "black",
+    lwd = 1
+  )
+}
+
+#------------- X-axis: parameter groups -------------#
+
+axis(1, at = c(2, 6),
+  labels = expression(widehat(lambda)[epsilon], widehat(lambda)[psi]),
+  line = 0.4, tick = FALSE, cex.axis = 1.3)
+
+#------------- Y-axis: label -------------#
+
+mtext("Log estimated value", side = 2, line = 1.7, cex = 1.2)
+
+
+#------------- Legend -------------#
+
+legend(
+  "topleft",
+  legend = c("SI", "Dense", "Stoch"),
+  fill = c("white", "black", "gray"),
+  border = "black",
+  text.col = "black",
+  # bty = "n",          
+  box.col = "black",  # bounding box color
+  box.lwd = 1,       # bounding box thickness
+  cex = 0.8
+)
+```
+
+
+# Score Plot
+```{r}
+
+par(mar = c(3.3, 3, 0.2, 1), mgp = c(3, 0.6, 0))
+
+#--------------------------------------------------#
+# Score for lambda_epsilon
+#--------------------------------------------------#
+
+plot(lam0_grid, selected_score0, type = "l", lwd = 2, lty = 1, 
+     xlab = "", ylab = "", ylim = c(-45,45))
+mtext(expression(widehat(lambda)[epsilon]), side = 1, line = 2.3, cex = 1.2)
+mtext("Score", side = 2, line = 1.7, cex = 1.2)
+
+lines(lam0_grid, dense_score0, lwd = 2, lty = 2)
+lines(lam0_grid, stoch_score0, lwd = 2, lty = 4)
+
+# y = 0
+abline(h = 0, lwd = 1.5, lty = 3)
+axis(2, at = 0, labels = 0, las = 0, cex.axis = 1)
+
+legend("topleft", legend = c("SI", "Dense", "Stoch"), lty = c(1, 2, 4), lwd = 2, cex = 0.8)
+
+
+#--------------------------------------------------#
+# Score for lambda_psi
+#--------------------------------------------------#
+
+plot(lam1_grid, selected_score1, type = "l", lwd = 2, lty = 1,
+     xlab = "", ylab = "", ylim = c(-8,8))
+mtext(expression(widehat(lambda)[psi]), side = 1, line = 2.3, cex = 1.2)
+mtext("Score", side = 2, line = 1.7, cex = 1.2)
+
+lines(lam1_grid, dense_score1, lwd = 2, lty = 2)
+lines(lam1_grid, stoch_score1, lwd = 2, lty = 4)
+
+# y = 0
+abline(h = 0, lwd = 1.5, lty = 3)
+axis(2, at = 0, labels = 0, las = 0, cex.axis = 1)
+
+legend("topleft", legend = c("SI", "Dense", "Stoch"), lty = c(1, 2, 4), lwd = 2, cex = 0.8)
+
+
+```

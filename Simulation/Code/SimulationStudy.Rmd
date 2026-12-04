@@ -1,0 +1,772 @@
+---
+title: "Code for Section 6: Simulation Studies"
+authors: "Hangcen Zou and Debashis Mondal"
+date: "`r Sys.Date()`"
+output: html_document
+fontsize: 11pt
+geometry: margin=1in
+---
+
+# Overview
+
+This document provides reproducible code for the analysis presented in the simulation section of the main manuscript. The workflow includes:
+
+1. Problem generation
+2. Selected inverse function
+3. Dense matrix inverse function
+4. REML parameter estimation via h-likelihood
+5. REML parameter estimation via Hutchinson Stochastic Approximation
+6. REML parameter estimation via MM algorithm
+7. Methods comparison
+8. REML standard error
+9. Monte Carlo for REML estimation
+10. REML score equation
+
+# Libraries
+```{r}
+library(igraph)
+library(Matrix)
+library(fields)
+library(MASS)
+library(sparseinv)
+library(SparseChol)
+library(spam)
+library(LatticeKrig)
+```
+
+# 1. Problem Generation 
+```{r}
+#------------- Setup -------------#
+
+set.seed(80)
+# parameters
+true_lam0 <- 0.1
+true_lam1 <- 0.5
+# number of samples
+n <- 1000
+
+#------------- Location Generation -------------#
+
+location <- cbind(runif(n, min=0, max=1), runif(n, min=0, max=1)) 
+
+
+#------------- Adjacency Matrix -------------#
+
+# use LKDist to find pairwise distances within a maximum distance
+dis <- LKDist(location, location, delta = sqrt(15/(pi*n)), distance.type = "Euclidean")
+
+# check average number of neighbors
+(length(dis$ra) - n) / n
+
+# uniform weights
+dis$ra <- ifelse(dis$ra > 0, 1, 0)
+
+# adjacency matrix
+adj_matrix <- as.dgCMatrix.spam(spind2spam(dis))
+diag(adj_matrix) <- 0
+
+
+#------------- Laplacian Matrix -------------#
+
+# construct graph
+graph <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE)
+# check if the graph is connected
+is_connected(graph)
+
+# construct sparse Laplacian matrix
+Q <- laplacian_matrix(graph, sparse = TRUE)
+# check degrees
+summary(as.numeric(diag(Q)))
+# normalize the degree of each vertex 
+Q <- Q / mean(as.numeric(diag(Q)))
+# add perturbation
+Q <- Q + 1e-9 * Diagonal(n)
+# LDU Cholesky decomposition
+K <- Cholesky(Q, perm = TRUE, super = FALSE, LDL = TRUE)
+# expand the original compact representation 
+K0 <- expand2(K, LDL = TRUE)
+
+
+#------------- Data Generation  -------------#
+
+# upper triangular matrix of Cholesky decomposition Q=BR
+R <- sqrt(K0$D) %*% K0$L1. %*% K0$P1
+
+# generate data with precision matrix = lam1*Q + lam0*I
+y <- as.matrix(solve(R,rnorm(n),sparse=T))/sqrt(true_lam1) + rnorm(n)/sqrt(true_lam0)
+```
+
+# 2. Selected Inverse
+```{r}
+
+eval_selected <- function(lam0, lam1, K0, precision_matrix){
+  
+  # permutation matrix
+  permutation <- K0$P1.*1
+  # selected inverse of the precision matrix (match permutation with Cholesky decomposition)
+  TD_inv_precision <- Takahashi_Davis(Q=precision_matrix, P=permutation, return_perm_chol=1)
+  
+  # diagonal of hat matrix
+  H <- c( lam0*diag(TD_inv_precision$S), 
+          lam1*rowSums( (K0$L1.%*%K0$P1%*%TD_inv_precision$S) * (K0$L1.%*%K0$P1) * diag(K0$D) ) )
+  
+  return(H)
+  
+}
+```
+
+# 3. Dense Matrix Inverse
+```{r}
+eval_dense <- function(lam0, lam1, K0, precision_matrix){
+  
+  # full inverse of the precision matrix
+  inv_precision <- solve(precision_matrix)
+  
+  # diagonal of hat matrix
+  H <- c( lam0*diag(inv_precision), 
+          lam1*rowSums( (K0$L1.%*%K0$P1%*%inv_precision) * (K0$L1.%*%K0$P1) * diag(K0$D) ) )
+  
+  return(H)
+  
+}
+```
+
+# 4. REML via H-likelihood
+```{r}
+fit_hlik <- function(lam0, lam1, Q, K0, y, n, method){
+  
+  # covariates of gamma glm
+  z1 <- c(rep(1,n), rep(0,n))
+  z2 <- c(rep(0,n), diag(K0$D))
+  # measure convergence
+  ep <- 1
+  # number of iterations
+  dummy <- 1
+  # initial parameter value
+  est_lam <- c(lam0, lam1)
+  
+  # keep track of valid locations
+  valid_err_idx <- seq(1,2*n,1)
+  valid_H_idx <- seq(1,2*n,1)
+  
+  # keep track of time used
+  start_time <- Sys.time()
+  
+  # h-likelihood iteration
+  while(ep>.00001){
+    
+    # update parameters
+    lam0 <- est_lam[1]
+    lam1 <- est_lam[2]
+    
+    # augmented model
+    
+    # precision matrix with parameters
+    precision_matrix <- lam0*Diagonal(n) + lam1*Q
+    
+    # BLUP
+    psi_hat <- lam0*solve(precision_matrix,y,sparse=T)
+    # error
+    err <- rbind(y-psi_hat, -K0$L1.%*%K0$P1%*%psi_hat)
+    
+    # gamma glm 
+    
+    if (method == "selected") {
+      H <- eval_selected(lam0, lam1, K0, precision_matrix)
+    } else if (method == "dense") {
+      H <- eval_dense(lam0, lam1, K0, precision_matrix)
+    }
+    
+    # response of gamma glm
+    res <- as.matrix(err^2/(1-H))
+    # valid locations for gamma glm
+    valid_err_idx <- intersect(valid_err_idx, which(abs(err)>10^(-6))) 
+    valid_H_idx <- intersect(valid_H_idx, which(H<1-10^(-6))) 
+    valid_idx <- intersect(valid_err_idx, valid_H_idx)
+    # gamma glm with default inverse link
+    lam_glm <- glm( res[valid_idx]~-1+z1[valid_idx]+z2[valid_idx],family=Gamma(), weights=(1-H[valid_idx]))
+    # estimation of lam0 and lam1
+    lam_new <- as.numeric(lam_glm$coeff)
+    # print(lam_new)
+    
+    # updating
+    ep <- sum(abs(lam_new-est_lam)/est_lam)
+    est_lam <- lam_new
+    dummy <- dummy+1
+  }
+  
+  lam0 <- est_lam[1]
+  lam1 <- est_lam[2]
+  precision_matrix <- lam0*Diagonal(n) + lam1*Q
+  psi_hat <- lam0 * solve(precision_matrix, y, sparse = TRUE)
+  err <- rbind(y-psi_hat, -K0$L1.%*%K0$P1%*%psi_hat)
+  
+  list(
+    est_lam = est_lam,
+    psi_hat = psi_hat,
+    Hii = H,
+    error = err,
+    precision_matrix = precision_matrix,
+    nnz_A_lower = nnzero(tril(precision_matrix)),
+    nnz_L = nnzero(K0$L1.),
+    iteration = dummy-1,
+    runtime = Sys.time()-start_time
+  )
+  
+}
+```
+
+# 5. REML via Hutchinson Stochastic Approximation
+```{r}
+fit_stoch <- function(lam0, lam1, Q, K0, y, n, n_probe = 50, seed = 123){
+  
+  # measure convergence
+  ep <- 1
+  # number of iterations
+  dummy <- 1
+  # initial parameter value
+  est_lam <- c(lam0, lam1)
+  # probes
+  set.seed(seed)
+  probe <- matrix(sample(c(-1, 1), (n+n)*n_probe, replace=TRUE), ncol=n_probe)
+  
+  # augmented model
+  L <- K0$P1.%*%K0$L1
+  Z <- rbind(Diagonal(n),t(L))
+  Gamma0 <- c(rep(1,n), rep(0,n))
+  Gamma1 <- c(rep(0,n), diag(K0$D))
+  
+  # keep track of time used
+  start_time <- Sys.time()
+  
+  # Newton-Raphson iteration
+  while(ep>.00001){
+    
+    # update parameters
+    lam0 <- est_lam[1]
+    lam1 <- est_lam[2]
+    
+    # precision matrix with parameters
+    precision_matrix <- lam0*Diagonal(n) + lam1*Q
+    precision_chol <- Cholesky(precision_matrix, LDL = FALSE, perm = TRUE)
+    
+    # BLUP
+    psi_hat <- lam0*solve(precision_chol, y, sparse=T)
+    # error
+    err <- rbind(y-psi_hat, -t(L)%*%psi_hat)
+    
+    # approximate score equation
+    c0 <- solve(precision_chol, t(Z)%*%(Gamma0*probe), sparse=T)
+    c1 <- solve(precision_chol, t(Z)%*%(Gamma1*probe), sparse=T)
+    
+    score0 <- sum(Gamma0*err^2) - n/lam0 + mean(colSums(probe*Z%*%c0))
+    score1 <- sum(Gamma1*err^2) - n/lam1 + mean(colSums(probe*Z%*%c1))
+    U <- c(score0, score1)
+    
+    # Hessian
+    b0 <- solve(precision_chol, t(Z)%*%(Gamma0*err), sparse=T)
+    b1 <- solve(precision_chol, t(Z)%*%(Gamma1*err), sparse=T)
+    c00 <- solve(precision_chol, t(Z)%*%(Gamma0*Z)%*%c0, sparse=T)
+    c11 <- solve(precision_chol, t(Z)%*%(Gamma1*Z)%*%c1, sparse=T)
+    c01 <- solve(precision_chol, t(Z)%*%(Gamma1*Z)%*%c0, sparse=T)
+    J00 <- -2*sum(Gamma0*err*Z%*%b0) + n/lam0^2 - mean(colSums(probe*Z%*%c00))
+    J11 <- -2*sum(Gamma1*err*Z%*%b1) + n/lam1^2 - mean(colSums(probe*Z%*%c11))
+    J01 <- -2*sum(Gamma0*err*Z%*%b1) - mean(colSums(probe*Z%*%c01))
+    J <- matrix(c(J00,J01,J01,J11), nrow=2)
+    
+    # update
+    step <- solve(J, U)
+    alpha <- 1
+    # avoid negative precision values
+    repeat {
+      lam_new <- est_lam - alpha*step
+      if (all(lam_new > 0)) break
+      alpha <- alpha/2
+      if (alpha < 1e-8)
+        stop("Newton step failed to maintain positive precisions.")
+    }
+    # print(lam_new)
+    
+    # updating
+    ep <- sum(abs(lam_new-est_lam)/est_lam)
+    est_lam <- lam_new
+    dummy <- dummy+1
+  }
+  
+  # last update
+  lam0 <- est_lam[1]
+  lam1 <- est_lam[2]
+  precision_matrix <- lam0*Diagonal(n) + lam1*Q
+  precision_chol <- Cholesky(precision_matrix, LDL = FALSE, perm = TRUE)
+  psi_hat <- lam0 * solve(precision_chol, y, sparse = TRUE)
+  err <- rbind(y-psi_hat, -t(L)%*%psi_hat)
+  # score equation
+  c0 <- solve(precision_chol, t(Z)%*%(Gamma0*probe), sparse=T)
+  c1 <- solve(precision_chol, t(Z)%*%(Gamma1*probe), sparse=T)
+  score0 <- sum(Gamma0*err^2) - n/lam0 + mean(colSums(probe*Z%*%c0))
+  score1 <- sum(Gamma1*err^2) - n/lam1 + mean(colSums(probe*Z%*%c1))
+  U <- c(score0, score1)
+  
+  list(
+    est_lam = est_lam,
+    psi_hat = psi_hat,
+    error = err,
+    precision_matrix = precision_matrix,
+    score = U,
+    nnz_A_lower = nnzero(tril(precision_matrix)),
+    nnz_L = nnzero(K0$L1.),
+    iteration = dummy-1,
+    runtime = Sys.time()-start_time
+  )
+  
+}
+
+```
+
+# 6. REML via MM algorithm
+```{r}
+fit_mm <- function(lam0, lam1, Q, K0, y, n){
+  
+  # measure convergence
+  ep <- 1
+  # number of iterations
+  dummy <- 1
+  # initial parameter value
+  est_lam <- c(lam0, lam1)
+  
+  # keep track of time used
+  start_time <- Sys.time()
+  
+  # h-likelihood iteration
+  while(ep>.00001){
+    
+    # update parameters
+    lam0 <- est_lam[1]
+    lam1 <- est_lam[2]
+    
+    # augmented model
+    
+    # precision matrix with parameters
+    precision_matrix <- lam0*Diagonal(n) + lam1*Q
+    
+    # permutation matrix
+    permutation <- K0$P1.*1
+    # selected inverse of the precision matrix (match permutation with Cholesky decomposition)
+    TD_inv_precision <- Takahashi_Davis(Q=precision_matrix, P=permutation, return_perm_chol=1)
+    
+    # BLUP
+    psi_hat <- lam0*solve(precision_matrix,y,sparse=T)
+    
+    # quantities needed at each iteration
+    s <- sum(diag(TD_inv_precision$S))
+    rss <- sum((y-psi_hat)^2)
+    q <- as.numeric(t(psi_hat)%*%Q%*%psi_hat)
+    w <- (n-lam0*s)/lam1
+
+    # new parameter estimates
+    lam0 <- n/(s+rss)
+    lam1 <- n/(w+q)
+    lam_new <- c(lam0, lam1)
+    
+    # print(lam_new)
+    
+    # updating
+    ep <- sum(abs(lam_new-est_lam)/est_lam)
+    est_lam <- lam_new
+    dummy <- dummy+1
+  }
+  
+  precision_matrix <- lam0*Diagonal(n) + lam1*Q
+  psi_hat <- lam0 * solve(precision_matrix, y, sparse = TRUE)
+  err <- rbind(y-psi_hat, -K0$L1.%*%K0$P1%*%psi_hat)
+  
+  list(
+    est_lam = est_lam,
+    psi_hat = psi_hat,
+    error = err,
+    precision_matrix = precision_matrix,
+    iteration = dummy-1,
+    runtime = Sys.time()-start_time
+  )
+  
+}
+```
+
+# 7. Comparison between selected inverse, full matrix inverse, stochastic approximation, and MM algorithm
+```{r}
+#------------- Functions -------------#
+
+# adjusted profile log-likelihood
+minus2_loglik_augmented <- function(REML_result, Q, K0, n) {
+
+  lam0 <- REML_result$est_lam[1]
+  lam1 <- REML_result$est_lam[2]
+  err0 <- REML_result$error[1:n]
+  err1 <- REML_result$error[(n+1):(2*n)]
+  d <- diag(K0$D)
+  
+  A <- lam0*Diagonal(n) + lam1*Q
+  logdet_A <- as.numeric(determinant(A, logarithm = TRUE)$modulus)
+  
+  n * log(2 * pi / lam0) +
+    sum(log(2 * pi / (lam1 * d))) +
+    lam0 * sum(err0^2) +
+    lam1 * sum(d * err1^2) +
+    logdet_A - n * log(2 * pi)
+}
+
+
+#------------- Comparison -------------#
+selected_result <- fit_hlik(lam0=0.5, lam1=1, Q, K0, y, n, "selected")
+dense_result <- fit_hlik(lam0=0.5, lam1=1, Q, K0, y, n, "dense")
+hutchinson_result <- fit_stoch(lam0=0.5, lam1=1, Q, K0, y, n, n_probe = 50, seed = 123)
+mm_result <- fit_mm(lam0=0.5, lam1=1, Q, K0, y, n)
+
+minus2_loglik_augmented(selected_result, Q, K0, n)
+minus2_loglik_augmented(dense_result, Q, K0, n)
+minus2_loglik_augmented(hutchinson_result, Q, K0, n)
+minus2_loglik_augmented(mm_result, Q, K0, n)
+
+# Hii values
+max(abs(selected_result$Hii[1:n] - dense_result$Hii[1:n]))
+max(abs(selected_result$Hii[(n+1):(2*n)] - dense_result$Hii[(n+1):(2*n)]))
+
+# prediction variance
+selected_var <- diag(Takahashi_Davis(Q=selected_result$precision_matrix, P=K0$P1.*1, return_perm_chol=1)$S)
+dense_var <- diag(solve(dense_result$precision_matrix))
+max(abs(selected_var - dense_var))
+
+# estimates
+selected_result$est_lam
+dense_result$est_lam
+hutchinson_result$est_lam
+mm_result$est_lam
+
+# number of iterations
+selected_result$iteration
+dense_result$iteration
+hutchinson_result$iteration
+mm_result$iteration
+
+# runtime
+selected_result$runtime
+dense_result$runtime
+hutchinson_result$runtime
+mm_result$runtime
+
+# peak memory
+peak_memory_of_call <- function(fun, ...) {
+
+  # Clean up and reset maximum-memory statistics
+  gc()
+  gc(reset = TRUE)
+  start <- gc(reset = TRUE)
+  result <- do.call(fun, list(...))
+  end <- gc(reset = FALSE)
+
+  # Peak additional Vcell memory in MiB
+  peak_memory_mib <-
+    end["Vcells", "max used"] * 8 / 1024^2 -
+    start["Vcells", "used"] * 8 / 1024^2
+
+  rm(result)
+  gc()
+  peak_memory_mib
+}
+
+true_precision <- true_lam0*Diagonal(n) + true_lam1*Q
+peak_memory_of_call(eval_selected, true_lam0, true_lam1, K0, true_precision)
+peak_memory_of_call(eval_dense, true_lam0, true_lam1, K0, true_precision)
+peak_memory_of_call(eval_hutchinson, true_lam0, true_lam1, K0, true_precision, n)
+
+# fill-in
+selected_result$nnz_A_lower
+selected_result$nnz_L
+```
+
+# 8. standard error
+```{r}
+#------------ available from REML ------------# 
+# response 
+y
+# incidence matrix
+F_matrix <- Diagonal(n)
+# Laplacian matrix
+Q
+# BLUP
+psi_hat <- selected_result$psi_hat
+# estimated precision parameters
+lam0 <- selected_result$est_lam[1]
+lam1 <- selected_result$est_lam[2]
+# precision matrix 
+precision_matrix <- lam0*t(F_matrix)%*%F_matrix + lam1*Q
+
+
+
+#------------ pseudo-response solves ------------# 
+error <- y - F_matrix%*%psi_hat
+
+s0 <- lam0*error
+d_psi0 <- lam0*t(F_matrix)%*%s0
+psi0 <- solve(precision_matrix,d_psi0)
+e0 <- s0 - F_matrix%*%psi0
+
+s1 <- lam1*F_matrix%*%psi_hat
+d_psi1 <- lam0*t(F_matrix)%*%s1
+psi1 <- solve(precision_matrix,d_psi1)
+e1 <- s1 - F_matrix%*%psi1
+
+
+
+
+#------------ average information matrix and variance estimation ------------# 
+AI00 <- as.numeric((lam0/2)*t(s0)%*%e0)
+AI01 <- as.numeric((lam0/2)*t(s0)%*%e1)
+AI11 <- as.numeric((lam0/2)*t(s1)%*%e1)
+AI_tau <- matrix(c(AI00,AI01,AI01,AI11), nrow=2)
+
+J <- -diag(c(lam0^(-2),lam1^(-2)))
+AI_lam <- t(J)%*%AI_tau%*%J
+cov_lam <- solve(AI_lam)
+sqrt(diag(cov_lam))
+
+
+
+
+#------------ dense matrix computation ------------# 
+
+V1 <- F_matrix%*%solve(Q,t(F_matrix),sparse=T)
+V <- (1/lam0)*diag(n) + (1/lam1)*V1
+V_inv <- solve(V)
+P <- V_inv
+
+# expected information matrix
+EI00 <- sum(diag(P%*%P))/2
+EI01 <- sum(diag(P%*%P%*%V1))/2
+EI11 <- sum(diag(P%*%V1 %*% P%*%V1))/2
+EI_tau <- matrix(c(EI00,EI01,EI01,EI11), nrow=2)
+
+J <- -diag(c(lam0^(-2),lam1^(-2)))
+EI_lam <- t(J)%*%EI_tau%*%J
+cov_lam_dense <- solve(EI_lam)
+sqrt(diag(cov_lam_dense))
+```
+
+# 9. Monte Carlo for REML estimation
+```{r}
+# number of samples
+n <- 1000
+N <- 1000
+selected_lam <- cbind("lam0"=numeric(N),"lam1"=numeric(N))
+dense_lam <- cbind("lam0"=numeric(N),"lam1"=numeric(N))
+hutchinson_lam <- cbind("lam0"=numeric(N),"lam1"=numeric(N))
+mm_lam <- cbind("lam0"=numeric(N),"lam1"=numeric(N))
+
+i <- 1
+set.seed(260930)
+
+while(i<=N){
+  #------------- Location Generation -------------#
+  location <- cbind(runif(n, min=0, max=1), runif(n, min=0, max=1)) 
+  
+  #------------- Adjacency Matrix -------------#
+  # use LKDist to find pairwise distances within a maximum distance
+  dis <- LKDist(location, location, delta = sqrt(15/(pi*n)), distance.type = "Euclidean")
+  # check average number of neighbors
+  (length(dis$ra) - n) / n
+  # uniform weights
+  dis$ra <- ifelse(dis$ra > 0, 1, 0)
+  # adjacency matrix
+  adj_matrix <- as.dgCMatrix.spam(spind2spam(dis))
+  diag(adj_matrix) <- 0
+  
+  #------------- Laplacian Matrix -------------#
+  # construct graph
+  graph <- graph_from_adjacency_matrix(adj_matrix, weighted = TRUE)
+  # check if the graph is connected
+  if(!is_connected(graph)){
+    print(paste("graph disconnected at MC", i))
+    next
+  }else{
+    i <- i+1
+  }
+  # construct sparse Laplacian matrix
+  Q <- laplacian_matrix(graph, sparse = TRUE)
+  # normalize the degree of each vertex 
+  Q <- Q / mean(as.numeric(diag(Q)))
+  # add perturbation
+  Q <- Q + 1e-9 * Diagonal(n)
+  # LDU Cholesky decomposition
+  K <- Cholesky(Q, perm = TRUE, super = FALSE, LDL = TRUE)
+  # expand the original compact representation 
+  K0 <- expand2(K, LDL = TRUE)
+  
+  #------------- Data Generation  -------------#
+  # upper triangular matrix of Cholesky decomposition Q=BR
+  R <- sqrt(K0$D) %*% K0$L1. %*% K0$P1
+  # generate data with precision matrix = lam1*Q + lam0*I
+  y <- as.matrix(solve(R,rnorm(n),sparse=T))/sqrt(true_lam1) + rnorm(n)/sqrt(true_lam0)
+  
+  #------------- REML Estimation  -------------#
+  selected_result <- fit_hlik(lam0=0.5, lam1=1, Q, K0, y, n, "selected")
+  dense_result <- fit_hlik(lam0=0.5, lam1=1, Q, K0, y, n, "dense")
+  hutchinson_result <- fit_stoch(lam0=0.5, lam1=1, Q, K0, y, n, n_probe = 50, seed = floor(runif(1)*10^5))
+  mm_result <- fit_mm(lam0=0.5, lam1=1, Q, K0, y, n)
+  
+  selected_lam[(i-1),] <- selected_result$est_lam
+  dense_lam[(i-1),] <- dense_result$est_lam
+  hutchinson_lam[(i-1),] <- hutchinson_result$est_lam
+  mm_lam[(i-1),] <- mm_result$est_lam
+}
+
+apply(selected_lam, 2, sd) 
+apply(dense_lam, 2, sd) 
+apply(hutchinson_lam, 2, sd) 
+apply(mm_lam, 2, sd) 
+
+
+#------------Output Files------------# 
+
+dir_path <- file.path("..", "Output")
+
+write.table(selected_lam, file = file.path(dir_path, "selected_lam_mc.txt"),row.names = FALSE,col.names = TRUE)
+write.table(dense_lam, file = file.path(dir_path, "dense_lam_mc.txt"),row.names = FALSE,col.names = TRUE)
+write.table(hutchinson_lam, file = file.path(dir_path, "hutchinson_lam_mc.txt"),row.names = FALSE,col.names = TRUE)
+```
+
+# 10. REML score equations
+```{r}
+#------------- Functions -------------#
+eval_score <- function(lam0, lam1, Q, K0, y, n, method){
+
+  # precision matrix
+  precision_matrix <- lam0 * Diagonal(n) + lam1 * Q
+
+  # BLUP
+  psi_hat <- lam0 * solve(precision_matrix, y, sparse = TRUE)
+
+  # augmented residuals
+  err <- rbind(y - psi_hat, -K0$L1. %*% K0$P1 %*% psi_hat)
+
+  # hat matrix diagonal
+  if(method == "selected"){
+    H <- eval_selected(lam0, lam1, K0, precision_matrix)
+  } else if(method == "dense"){
+    H <- eval_dense(lam0, lam1, K0, precision_matrix)
+  } else {
+    stop("Unknown method")
+  }
+
+  # split residuals and hat diagonals
+  err0 <- as.numeric(err[1:n])
+  err1 <- as.numeric(err[(n+1):(2*n)])
+
+  H0 <- H[1:n]
+  H1 <- H[(n+1):(2*n)]
+
+  d <- diag(K0$D)
+
+  # score functions
+  score0 <- sum(err0^2) - sum(1-H0)/lam0
+  score1 <- sum(d*err1^2) - sum(1-H1)/lam1
+  
+  return(c(score0 = score0, score1 = score1))
+}
+
+
+eval_score_stoch <- function(lam0, lam1, Q, K0, y, n, probe){
+
+  # augmented model
+  L <- K0$P1. %*% K0$L1
+  Z <- rbind(Diagonal(n), t(L))
+  Gamma0 <- c(rep(1, n), rep(0, n))
+  Gamma1 <- c(rep(0, n), diag(K0$D))
+
+  # precision matrix
+  precision_matrix <- lam0 * Diagonal(n) + lam1 * Q
+  precision_chol <- Cholesky(precision_matrix, LDL = FALSE, perm = TRUE)
+
+  # BLUP
+  psi_hat <- lam0 * solve(precision_chol, y, sparse = TRUE)
+
+  # augmented residuals
+  err <- rbind(y - psi_hat, -t(L) %*% psi_hat)
+
+  # stochastic trace approximations
+  c0 <- solve(precision_chol, t(Z) %*% (Gamma0 * probe), sparse = TRUE)
+  c1 <- solve(precision_chol, t(Z) %*% (Gamma1 * probe), sparse = TRUE)
+
+  # score functions
+  score0 <- sum(Gamma0 * err^2) - n / lam0 + mean(colSums(probe * (Z %*% c0)))
+  score1 <- sum(Gamma1 * err^2) - n / lam1 + mean(colSums(probe * (Z %*% c1)))
+
+  return(c(score0 = score0, score1 = score1))
+}
+
+
+#------------- Setup -------------#
+
+lam0_grid <- seq(0.1005, 0.102, 0.0001)
+lam1_grid <- seq(0.485, 0.55, 0.0001)
+
+# Stochastic approximation
+n_probe <- 50
+seed <- 123
+# Generate probes once
+set.seed(seed)
+probe <- matrix(sample(c(-1, 1), 2*n*n_probe, replace = TRUE), nrow = 2*n, ncol = n_probe)
+
+# initialize
+selected_score0 <- numeric(length(lam0_grid))
+selected_score1 <- numeric(length(lam1_grid))
+
+dense_score0 <- numeric(length(lam0_grid))
+dense_score1 <- numeric(length(lam1_grid))
+
+stoch_score0 <- numeric(length(lam0_grid))
+stoch_score1 <- numeric(length(lam1_grid))
+
+
+#------------- Score for lambda_epsilon -------------#
+# Fix lambda_psi at its true value
+
+for(i in seq_along(lam0_grid)){
+
+  lam0 <- lam0_grid[i]
+  lam1 <- true_lam1
+
+  selected_score0[i] <- eval_score(lam0, lam1, Q, K0, y, n, "selected")["score0"]
+  dense_score0[i] <- eval_score(lam0, lam1, Q, K0, y, n, "dense")["score0"]
+  stoch_score0[i] <- eval_score_stoch(lam0, lam1, Q, K0, y, n, probe)["score0"]
+
+}
+
+
+
+#------------- Score for lambda_psi -------------#
+# Fix lambda_epsilon at its true value
+
+for(i in seq_along(lam1_grid)){
+
+  lam0 <- true_lam0
+  lam1 <- lam1_grid[i]
+
+  selected_score1[i] <- eval_score(lam0, lam1, Q, K0, y, n, "selected")["score1"]
+  dense_score1[i] <- eval_score(lam0, lam1, Q, K0, y, n, "dense")["score1"]
+  stoch_score1[i] <- eval_score_stoch(lam0, lam1, Q, K0, y, n, probe)["score1"]
+}
+
+
+
+#------------- Output Files -------------#
+
+dir_path <- file.path("..", "Output")
+
+lam0_score <- cbind(lam0_grid, selected_score0, dense_score0, stoch_score0)
+lam1_score <- cbind(lam1_grid, selected_score1, dense_score1, stoch_score1)
+
+write.table(lam0_score, file = file.path(dir_path, "lam0_score.txt"),row.names = FALSE,col.names = TRUE)
+write.table(lam1_score, file = file.path(dir_path, "lam1_score.txt"),row.names = FALSE,col.names = TRUE)
+```
+
+

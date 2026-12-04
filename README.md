@@ -64,7 +64,7 @@ The experiments compare parameter estimates, REML scores, standard errors, runti
 1.  Follow the [data download instructions](Application/Data/README.md) and place the source files in the corresponding country subdirectories.
 2.  Run `Application/Code/Ethiopia.Rmd` and `Application/Code/Malawi.Rmd` to reproduce the estimates, predictions, and prediction standard errors.
 3.  To reproduce the comparisons with conventional covariance models, run `Application/Code/geoR.Rmd`.
-4.  Run `Application/Code/ApplicationFigure.Rmd` to generate the figures from the files in `Application/Output/`.
+4. With the source data in place, run `Application/Code/ApplicationFigure.Rmd` using the precomputed results in `Application/Output/`. You can run this step without rerunning `Ethiopia.Rmd` or `Malawi.Rmd`. The figure script reads output files for specific neighborhood settings, such as `ethiopia8_psi_hat.txt` and `ethiopia8_se_predict.txt`.
 
 ### Section 6 simulations
 

@@ -76,5 +76,3 @@ The precomputed outputs can be used to regenerate the figures without rerunning 
 ## Citation
 
 Zou, H. and Mondal, D. (2026). *Fast Direct H-likelihood Estimation Using Selected Inverse for Irregular Spatial Data.*
-
-Zou, H. and Mondal, D. (2026). *Fast Direct H-likelihood Estimation Using Selected Inverse for Irregular Spatial Data.*
